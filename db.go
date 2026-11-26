@@ -811,7 +811,17 @@ func (db *DB) Close() error {
 	db.mmaplock.Lock()
 	defer db.mmaplock.Unlock()
 
-	return db.close()
+	// Make the file durable as it is closed: a commit that failed at
+	// maxBytes can leave unsynced pages and an announced size.
+	var err error
+	if db.opened && !db.readOnly && (!db.NoSync || common.IgnoreNoSync) {
+		err = fdatasync(db)
+	}
+	cerr := db.close()
+	if err == nil {
+		err = cerr
+	}
+	return err
 }
 
 func (db *DB) close() error {
