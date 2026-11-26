@@ -185,3 +185,90 @@ func TestOpen_CompletedInitNotReinitialized(t *testing.T) {
 		t.Fatal("Open rewrote a database with committed data")
 	}
 }
+
+// A file a valid meta of which names freelist and root pages that are in the file with their page
+// flags is not an interrupted initialization, though it holds only init's bytes and zeros: Open
+// opens it at that meta and writes nothing to it.
+func TestOpen_InitImageWithValidMetaNotReinitialized(t *testing.T) {
+	const ps = initTestPageSize
+	image := initImage(t)
+	for _, tc := range []struct {
+		name string
+		file []byte
+		txid int // the transaction ID of the meta Open opens at
+	}{
+		{"meta1-zeroed", keep(image, 4*ps, func(i int) bool { return i < ps || i >= 2*ps }), 0},
+		{"meta0-zeroed", keep(image, 4*ps, func(i int) bool { return i >= ps }), 1},
+		{"whole-image", image, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db")
+			if err := os.WriteFile(path, tc.file, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			db, err := bolt.Open(path, 0o600, &bolt.Options{PageSize: ps})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, err := db.Begin(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := tx.ID(); got != tc.txid {
+				t.Errorf("Open opened at txid %d, want %d", got, tc.txid)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(tc.file, after) {
+				t.Fatal("Open modified the file")
+			}
+		})
+	}
+}
+
+// Init's image with no valid meta, or with a valid meta naming a freelist or root page past the
+// file's end, is an interrupted initialization: Open initializes it again (the file becomes init's
+// whole image) and the database works.
+func TestOpen_InitImageWithoutValidMetaOverPagesReinitialized(t *testing.T) {
+	const ps = initTestPageSize
+	image := initImage(t)
+	isMeta := func(i int) bool { return i < 2*ps }
+	for _, tc := range []struct {
+		name string
+		file []byte
+	}{
+		{"metas-zero", keep(image, 4*ps, func(i int) bool { return !isMeta(i) })},
+		{"root-page-past-end", keep(image, 3*ps, func(i int) bool { return true })},
+		{"freelist-page-past-end", keep(image, 2*ps, func(i int) bool { return true })},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db")
+			if err := os.WriteFile(path, tc.file, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			db, err := bolt.Open(path, 0o600, &bolt.Options{PageSize: ps})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(image, after) {
+				t.Fatal("Open did not initialize the file again")
+			}
+			openAndUse(t, path)
+		})
+	}
+}

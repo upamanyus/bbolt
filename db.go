@@ -769,8 +769,9 @@ func (db *DB) initImage() []byte {
 // needsInit reports whether Open must initialize a file of the given size: a new (empty) file, or
 // one whose initialization a crash interrupted. Such a file is at most four pages long, every byte
 // it holds is zero or the byte init writes there, and it is not init's whole image (a database
-// whose init completed opens as usual). Its state is the empty database's, so initializing it
-// again loses nothing. Any other database holds a byte init does not write: a commit writes a
+// whose init completed opens as usual), and no valid meta of it names freelist and root pages
+// that are in it with their page flags (validMetaOverPages). Its state is the empty database's, so
+// initializing it again loses nothing. Any other database holds a byte init does not write: a commit writes a
 // page past the fourth, or a meta page of another transaction ID. A read-only Open initializes
 // only an empty file, as before.
 func (db *DB) needsInit(size int64) (bool, error) {
@@ -795,7 +796,48 @@ func (db *DB) needsInit(size int64) (bool, error) {
 			whole = false
 		}
 	}
-	return !whole, nil
+	if whole {
+		return false, nil
+	}
+	// A valid meta over the freelist and root pages it names is not an
+	// interrupted init. Init syncs those pages before the metas; a file whose
+	// data pages were lost (an older, unordered init, etcd-io/bbolt#567) still
+	// re-inits.
+	for i := 0; i < 2; i++ {
+		if db.validMetaOverPages(data, i) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// validMetaOverPages reports whether the meta in page i of data validates and
+// the pages it names lie in data with their flags: its freelist page, if it
+// names one, the freelist flag and its own id; its root page a leaf or branch
+// flag.
+func (db *DB) validMetaOverPages(data []byte, i int) bool {
+	n := uint64(len(data) / db.pageSize)
+	if uint64(i) >= n {
+		return false
+	}
+	m := db.pageInBuffer(data, common.Pgid(i)).Meta()
+	if m.Validate() != nil {
+		return false
+	}
+	if fl := m.Freelist(); fl != common.PgidNoFreelist {
+		if uint64(fl) >= n {
+			return false
+		}
+		if p := db.pageInBuffer(data, fl); !p.IsFreelistPage() || p.Id() != fl {
+			return false
+		}
+	}
+	root := m.RootBucket().RootPage()
+	if uint64(root) >= n {
+		return false
+	}
+	p := db.pageInBuffer(data, root)
+	return p.IsLeafPage() || p.IsBranchPage()
 }
 
 // Close releases all database resources.
