@@ -302,6 +302,13 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 	// bring back that meta over the overwritten pages. Synced before the file
 	// is mapped (nothing below writes it before the first commit).
 	if !db.readOnly && (!db.NoSync || common.IgnoreNoSync) {
+		// An invalid meta slot (a torn meta write) is poisoned before the sync,
+		// so that no later torn write over it can validate (poisonInvalidMeta).
+		if err = db.poisonInvalidMeta(); err != nil {
+			_ = db.close()
+			lg.Errorf("failed to repair db file's meta pages (%s): %v", path, err)
+			return nil, err
+		}
 		if err = fdatasync(db); err != nil {
 			_ = db.close()
 			lg.Errorf("failed to sync db file (%s): %v", path, err)
@@ -355,6 +362,44 @@ func Open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 // getPageSize reads the pageSize from the meta pages. It tries
 // to read the first meta page firstly. If the first page is invalid,
 // then it tries to read the second page using the default page size.
+// poisonInvalidMeta makes an invalid meta slot stay invalid under any later
+// torn write over it. When exactly one of the two meta pages validates, the
+// other's checksum is set to the bitwise complement of the checksum its own
+// fields need, and the page is written back (Open's fdatasync then makes it
+// durable). The poisoned page and the torn one it replaces have the same
+// field bytes, and every checksum byte of the poisoned page differs from the
+// byte those fields need, so no per-byte mix of the two validates. A later
+// meta write over the slot lands on whole valid metas, init's zeros or a
+// poisoned page: a torn mix of the old and new contents validates only if it
+// is one of them or by an FNV-64a coincidence among bbolt's own bytes. A file
+// shorter than two pages is left alone.
+func (db *DB) poisonInvalidMeta() error {
+	var bufs [2][]byte
+	var valid [2]bool
+	for i := 0; i < 2; i++ {
+		buf := make([]byte, db.pageSize)
+		if _, err := db.file.ReadAt(buf, int64(i)*int64(db.pageSize)); err != nil {
+			if err == io.EOF {
+				return nil
+			}
+			return err
+		}
+		bufs[i] = buf
+		valid[i] = db.pageInBuffer(buf, 0).Meta().Validate() == nil
+	}
+	if valid[0] == valid[1] {
+		return nil
+	}
+	j := 0
+	if valid[0] {
+		j = 1
+	}
+	m := db.pageInBuffer(bufs[j], 0).Meta()
+	m.SetChecksum(^m.Sum64())
+	_, err := db.ops.writeAt(bufs[j], int64(j)*int64(db.pageSize))
+	return err
+}
+
 func (db *DB) getPageSize() (int, error) {
 	var (
 		meta0CanRead, meta1CanRead bool

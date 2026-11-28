@@ -2,7 +2,9 @@ package bbolt_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"testing"
@@ -227,8 +229,11 @@ func TestOpen_InitImageWithValidMetaNotReinitialized(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(tc.file, after) {
-				t.Fatal("Open modified the file")
+			// Open poisons a zeroed (invalid) meta slot beside a valid one
+			// (poisonInvalidMeta): only that slot's checksum may change, to
+			// the complement of its fields' FNV-64a.
+			if want := poisonedImage(tc.file, ps); !bytes.Equal(want, after) {
+				t.Fatal("Open modified the file beyond poisoning an invalid meta slot")
 			}
 		})
 	}
@@ -271,4 +276,37 @@ func TestOpen_InitImageWithoutValidMetaOverPagesReinitialized(t *testing.T) {
 			openAndUse(t, path)
 		})
 	}
+}
+
+// poisonedImage is file with poisonInvalidMeta applied: when exactly one of the
+// two meta pages validates, the other's checksum is the complement of the
+// FNV-64a of its 56 field bytes.
+func poisonedImage(file []byte, ps int) []byte {
+	out := append([]byte(nil), file...)
+	if len(out) < 2*ps {
+		return out
+	}
+	const off, nfields = 16, 56
+	sum := func(p []byte) uint64 {
+		h := fnv.New64a()
+		_, _ = h.Write(p[off : off+nfields])
+		return h.Sum64()
+	}
+	valid := func(p []byte) bool {
+		m := p[off:]
+		return binary.LittleEndian.Uint32(m[0:4]) == 0xED0CDAED &&
+			binary.LittleEndian.Uint32(m[4:8]) == 2 &&
+			binary.LittleEndian.Uint64(m[nfields:nfields+8]) == sum(p)
+	}
+	p0, p1 := out[:ps], out[ps:2*ps]
+	v0, v1 := valid(p0), valid(p1)
+	if v0 == v1 {
+		return out
+	}
+	p := p1
+	if v1 {
+		p = p0
+	}
+	binary.LittleEndian.PutUint64(p[off+nfields:off+nfields+8], ^sum(p))
+	return out
 }
