@@ -366,3 +366,66 @@ func readFreelistPageIds(path string) ([]common.Pgid, error) {
 
 	return p.FreelistPageIds(), nil
 }
+
+// TestFailpoint_ViewWaitsForMetaSync checks that a read-only transaction never
+// sees a commit before the commit's meta page is synced: `writeMeta` writes the
+// new meta page and syncs it under `metalock`, which `beginTx` takes. Before,
+// the lock was released between the write and the `fdatasync`, so a `View`
+// begun in between read the new meta through the mapping (the page cache) and
+// returned data that a power loss before the sync would erase.
+func TestFailpoint_ViewWaitsForMetaSync(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+
+	bucketName := []byte(t.Name())
+	key := []byte("k")
+	err := db.Update(func(tx *bolt.Tx) error {
+		b, txerr := tx.CreateBucket(bucketName)
+		if txerr != nil {
+			return txerr
+		}
+		return b.Put(key, []byte("old"))
+	})
+	require.NoError(t, err)
+
+	const syncDelay = 2 * time.Second
+	require.NoError(t, gofail.Enable("beforeSyncMetaPage", fmt.Sprintf(`sleep(%d)`, syncDelay.Milliseconds())))
+	defer func() {
+		require.NoError(t, gofail.Disable("beforeSyncMetaPage"))
+	}()
+
+	start := time.Now()
+	updated := make(chan error, 1)
+	go func() {
+		updated <- db.Update(func(tx *bolt.Tx) error {
+			return tx.Bucket(bucketName).Put(key, []byte("new"))
+		})
+	}()
+
+	// Read until the writer is done. The failpoint sleeps after the meta page
+	// is written and before it is synced, and it starts after `start`: a View
+	// that returns the new value earlier than `start + syncDelay` saw the
+	// commit before its sync.
+	views := 0
+	for done := false; !done; {
+		select {
+		case err := <-updated:
+			require.NoError(t, err)
+			done = true
+		default:
+		}
+		var v string
+		require.NoError(t, db.View(func(tx *bolt.Tx) error {
+			v = string(tx.Bucket(bucketName).Get(key))
+			return nil
+		}))
+		views++
+		if v == "new" {
+			require.GreaterOrEqual(t, time.Since(start), syncDelay,
+				"a View returned the new value before its meta page was synced")
+		} else {
+			require.Equal(t, "old", v)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Greater(t, views, 1)
+}

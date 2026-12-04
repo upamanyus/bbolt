@@ -608,21 +608,26 @@ func (tx *Tx) writeMeta() error {
 	p := tx.db.pageInBuffer(buf, 0)
 	tx.meta.Write(p)
 
-	// Write the meta page to file.
+	// Write the meta page to file, and sync it, under metalock: a read-only
+	// transaction begins (beginTx) by copying the newest valid meta under
+	// metalock, through the mapping, which shows the page cache, so a reader
+	// begun between the write and the sync would see a commit that a power
+	// loss can still erase.
 	tx.db.metalock.Lock()
 	if _, err := tx.db.ops.writeAt(buf, int64(p.Id())*int64(tx.db.pageSize)); err != nil {
 		tx.db.metalock.Unlock()
 		lg.Errorf("writeAt failed, pgid: %d, pageSize: %d, error: %v", p.Id(), tx.db.pageSize, err)
 		return err
 	}
-	tx.db.metalock.Unlock()
 	if !tx.db.NoSync || common.IgnoreNoSync {
 		// gofail: var beforeSyncMetaPage struct{}
 		if err := fdatasync(tx.db); err != nil {
+			tx.db.metalock.Unlock()
 			lg.Errorf("[GOOS: %s, GOARCH: %s] fdatasync failed: %v", runtime.GOOS, runtime.GOARCH, err)
 			return err
 		}
 	}
+	tx.db.metalock.Unlock()
 
 	// Update statistics.
 	tx.stats.IncWrite(1)
