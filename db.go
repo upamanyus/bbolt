@@ -814,8 +814,9 @@ func (db *DB) initImage() []byte {
 // needsInit reports whether Open must initialize a file of the given size: a new (empty) file, or
 // one whose initialization a crash interrupted. Such a file is at most four pages long, every byte
 // it holds is zero or the byte init writes there, and it is not init's whole image (a database
-// whose init completed opens as usual), and no valid meta of it names freelist and root pages
-// that are in it with their page flags (validMetaOverPages). Its state is the empty database's, so
+// whose init completed opens as usual), and either one of its two meta pages is not a valid meta
+// (a torn meta write) or no valid meta of it names freelist and root pages that are in it with
+// their page flags (validMetaOverPages). Its state is the empty database's, so
 // initializing it again loses nothing. Any other database holds a byte init does not write: a commit writes a
 // page past the fourth, or a meta page of another transaction ID. A read-only Open initializes
 // only an empty file, as before.
@@ -843,6 +844,14 @@ func (db *DB) needsInit(size int64) (bool, error) {
 	}
 	if whole {
 		return false, nil
+	}
+	// Without two valid metas, it is an interrupted init. Keeping it would
+	// open at a meta of txid 0 (meta 1 torn), which the release of pending
+	// pages to readers does not handle.
+	for i := 0; i < 2; i++ {
+		if (i+1)*db.pageSize > len(data) || db.pageInBuffer(data, common.Pgid(i)).Meta().Validate() != nil {
+			return true, nil
+		}
 	}
 	// A valid meta over the freelist and root pages it names is not an
 	// interrupted init. Init syncs those pages before the metas; a file whose

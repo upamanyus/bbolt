@@ -188,9 +188,9 @@ func TestOpen_CompletedInitNotReinitialized(t *testing.T) {
 	}
 }
 
-// A file a valid meta of which names freelist and root pages that are in the file with their page
-// flags is not an interrupted initialization, though it holds only init's bytes and zeros: Open
-// opens it at that meta and writes nothing to it.
+// Init's whole image is not an interrupted initialization: Open opens it at its newest meta and
+// writes nothing to it. (A file of init's bytes and zeros with one meta page torn is one:
+// TestOpen_InitImageWithoutValidMetaOverPagesReinitialized.)
 func TestOpen_InitImageWithValidMetaNotReinitialized(t *testing.T) {
 	const ps = initTestPageSize
 	image := initImage(t)
@@ -199,8 +199,6 @@ func TestOpen_InitImageWithValidMetaNotReinitialized(t *testing.T) {
 		file []byte
 		txid int // the transaction ID of the meta Open opens at
 	}{
-		{"meta1-zeroed", keep(image, 4*ps, func(i int) bool { return i < ps || i >= 2*ps }), 0},
-		{"meta0-zeroed", keep(image, 4*ps, func(i int) bool { return i >= ps }), 1},
 		{"whole-image", image, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -239,8 +237,9 @@ func TestOpen_InitImageWithValidMetaNotReinitialized(t *testing.T) {
 	}
 }
 
-// Init's image with no valid meta, or with a valid meta naming a freelist or root page past the
-// file's end, is an interrupted initialization: Open initializes it again (the file becomes init's
+// Init's image with a meta page that is not a valid meta (the second write of init torn: one or
+// both meta pages zero), or with a valid meta naming a freelist or root page past the file's end,
+// is an interrupted initialization: Open initializes it again (the file becomes init's
 // whole image) and the database works.
 func TestOpen_InitImageWithoutValidMetaOverPagesReinitialized(t *testing.T) {
 	const ps = initTestPageSize
@@ -251,6 +250,9 @@ func TestOpen_InitImageWithoutValidMetaOverPagesReinitialized(t *testing.T) {
 		file []byte
 	}{
 		{"metas-zero", keep(image, 4*ps, func(i int) bool { return !isMeta(i) })},
+		{"meta1-zeroed", keep(image, 4*ps, func(i int) bool { return i < ps || i >= 2*ps })},
+		{"meta0-zeroed", keep(image, 4*ps, func(i int) bool { return i >= ps })},
+		{"meta1-first-half-lost", keep(image, 4*ps, func(i int) bool { return i < ps || i >= ps+ps/2 })},
 		{"root-page-past-end", keep(image, 3*ps, func(i int) bool { return true })},
 		{"freelist-page-past-end", keep(image, 2*ps, func(i int) bool { return true })},
 	} {
@@ -309,4 +311,56 @@ func poisonedImage(file []byte, ps int) []byte {
 	}
 	binary.LittleEndian.PutUint64(p[off+nfields:off+nfields+8], ^sum(p))
 	return out
+}
+
+// A power loss during init's meta write can keep meta page 0 (txid 0) and tear meta page 1. Open
+// initializes such a file again, so no read transaction has txid 0: a reader of txid 0 made the
+// release of pending pages (tid-1) wrap, and its pages were reallocated and overwritten while it
+// was open.
+func TestOpen_TornInitMetaReaderPagesKept(t *testing.T) {
+	const ps = initTestPageSize
+	image := initImage(t)
+	file := keep(image, 4*ps, func(i int) bool { return i < ps || i >= 2*ps })
+	path := filepath.Join(t.TempDir(), "db")
+	if err := os.WriteFile(path, file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A large initial mapping, as etcd's backend uses, so that the writers below never remap
+	// under the open reader.
+	db, err := bolt.Open(path, 0o600, &bolt.Options{PageSize: ps, InitialMmapSize: 1 << 24})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	reader, err := db.Begin(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback()
+	if reader.ID() == 0 {
+		t.Error("Open kept a torn init: the reader has txid 0")
+	}
+	const root = 3 // the root page of init's empty database
+	rootImage := image[root*ps : (root+1)*ps]
+	for i := 0; i < 20; i++ {
+		if err := db.Update(func(tx *bolt.Tx) error {
+			b, err := tx.CreateBucket([]byte{byte('a' + i)})
+			if err != nil {
+				return err
+			}
+			return b.Put([]byte("k"), []byte("v"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(cur[root*ps:(root+1)*ps], rootImage) {
+			t.Fatalf("after %d commits, the open reader's root page %d was overwritten", i+1, root)
+		}
+		if k, _ := reader.Cursor().First(); k != nil {
+			t.Fatalf("after %d commits, the open reader sees key %q in its empty snapshot", i+1, k)
+		}
+	}
 }
